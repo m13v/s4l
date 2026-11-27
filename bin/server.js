@@ -4751,7 +4751,7 @@ async function handleApi(req, res) {
 
   // Auth: no-op when CLIENT_MODE is unset (local operator use).
   // When CLIENT_MODE=1, require a Firebase Bearer token and enforce admin/project claims.
-  const av = await auth.verifyAuth(req, p);
+  const av = await auth.verifyAuth(req, p, pq);
   if (!av.ok) return json(res, { error: av.error, detail: av.detail || null }, av.status);
   req.user = av.user;
 
@@ -5565,8 +5565,11 @@ async function handleApi(req, res) {
     return (async () => {
       const rows = await pq(
         "SELECT activity_key, status, requested_at FROM deletion_requests " +
-        "WHERE status = 'pending' ORDER BY requested_at DESC LIMIT 5000"
+        "WHERE status = 'pending' AND ($1::boolean OR project = ANY($2::text[])) " +
+        "ORDER BY requested_at DESC LIMIT 5000",
+        [req.user.admin, req.user.projects]
       );
+      if (!rows) return json(res, { error: 'deletion_history_unavailable' }, 503);
       return json(res, { requests: rows || [] });
     })().catch(e => json(res, { error: e.message }, 500));
   }
@@ -16232,6 +16235,7 @@ function renderStyleStats(payload, meta) {
 // Stale by an hour is fine; the dashboard reloads on any meaningful change.
 let _styleMetaPromise = null;
 function getStyleMeta() {
+  if (window.SA_IS_ADMIN === false) return Promise.resolve({});
   if (_styleMetaPromise) return _styleMetaPromise;
   _styleMetaPromise = fetch('/api/styles/meta')
     .then(r => r.json())

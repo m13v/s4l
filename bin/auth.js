@@ -29,6 +29,7 @@ const ADMIN_ONLY_PATTERNS = [
   /^\/api\/phase\/[^/]+\/interval$/,
   /^\/api\/config$/,
   /^\/api\/env$/,
+  /^\/api\/styles\/meta$/,
   /^\/api\/logs(\/.*)?$/,
   /^\/api\/webhooks(\/.*)?$/,
   /^\/api\/status$/,
@@ -46,7 +47,7 @@ function extractToken(req) {
   return m ? m[1].trim() : null;
 }
 
-async function verifyAuth(req, pathname) {
+async function verifyAuth(req, pathname, query) {
   if (!CLIENT_MODE) {
     return { ok: true, user: { uid: 'local', email: 'local', admin: true, projects: [] } };
   }
@@ -56,20 +57,34 @@ async function verifyAuth(req, pathname) {
     return { ok: false, status: 401, error: 'missing_token' };
   }
   try {
-    const decoded = await getAdmin().auth().verifyIdToken(token);
+    const decoded = await getAdmin().auth().verifyIdToken(token, true);
+    if (!decoded.email_verified || !decoded.email) {
+      return { ok: false, status: 403, error: 'verified_email_required' };
+    }
+    const rows = await query(
+      'SELECT admin, projects FROM dashboard_users WHERE firebase_uid=$1 AND lower(email)=lower($2)',
+      [decoded.uid, decoded.email]
+    );
+    if (!rows) return { ok: false, status: 503, error: 'authorization_unavailable' };
+    const approved = rows[0];
+    if (!approved) return { ok: false, status: 403, error: 'dashboard_access_required' };
+    const granted = Array.isArray(decoded.projects) ? decoded.projects : [];
     const user = {
       uid: decoded.uid,
-      email: decoded.email || null,
-      admin: decoded.admin === true,
-      projects: Array.isArray(decoded.projects) ? decoded.projects : [],
+      email: decoded.email,
+      admin: approved.admin === true && decoded.admin === true,
+      projects: (approved.projects || []).filter(project => granted.includes(project)),
     };
+    if (!user.admin && !user.projects.length) {
+      return { ok: false, status: 403, error: 'dashboard_access_required' };
+    }
     if (isAdminOnly(pathname) && !user.admin) {
       console.warn(JSON.stringify({ event: 'auth_reject', reason: 'admin_required', path: pathname, uid: user.uid, email: user.email }));
       return { ok: false, status: 403, error: 'admin_required' };
     }
     return { ok: true, user };
   } catch (e) {
-    console.warn(JSON.stringify({ event: 'auth_reject', reason: 'invalid_token', path: pathname, errCode: e.code || null, errMessage: e.message, tokenHead: token.slice(0, 20), tokenLen: token.length }));
+    console.warn(JSON.stringify({ event: 'auth_reject', reason: 'invalid_token', path: pathname, errCode: e.code || null, errMessage: e.message }));
     return { ok: false, status: 401, error: 'invalid_token', detail: e.message };
   }
 }

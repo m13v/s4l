@@ -108,12 +108,8 @@ async function syncOne(client, dbRow) {
     if (e.code === 'auth/user-not-found') return { email: dbRow.email, action: 'absent_skipped' };
     throw e;
   }
-  // 1. Write Firebase UID back to DB if missing/changed.
-  if (dbRow.firebase_uid !== fb.uid) {
-    await client.query(
-      'UPDATE dashboard_users SET firebase_uid=$1 WHERE email=$2',
-      [fb.uid, dbRow.email]
-    );
+  if (fb.disabled || dbRow.firebase_uid !== fb.uid) {
+    throw new Error('Unbound, changed or disabled Firebase UID for ' + dbRow.email);
   }
   // 2. Update Firebase custom claims so they match the DB row exactly.
   await admin.auth().setCustomUserClaims(fb.uid, {
@@ -152,9 +148,13 @@ async function createCmd(email) {
     let fb;
     try {
       fb = await admin.auth().getUserByEmail(email);
+      if (fb.disabled || r.rows[0].firebase_uid !== fb.uid) {
+        throw new Error('Refusing to adopt an existing unbound or disabled account');
+      }
       console.log(`  exists      ${email}  uid=${fb.uid} (will resync claims)`);
     } catch (e) {
       if (e.code !== 'auth/user-not-found') throw e;
+      if (r.rows[0].firebase_uid) throw new Error('Provisioned Firebase UID is missing');
       // emailVerified false: the user proves ownership when they click the
       // magic link, at which point Firebase flips this true automatically.
       fb = await admin.auth().createUser({ email, emailVerified: false });
