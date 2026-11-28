@@ -110,11 +110,11 @@ def _headers():
     return headers
 
 
-def _private_headers():
-    key = os.environ.get("S4L_PRIVATE_WORKER_KEY")
+def _private_headers(variable, slot):
+    key = os.environ.get(variable)
     if not key:
         key = subprocess.check_output(
-            ["/usr/bin/security", "find-generic-password", "-s", "s4l-private-worker-key", "-w"],
+            ["/usr/bin/security", "find-generic-password", "-s", slot, "-w"],
             text=True, stderr=subprocess.DEVNULL,
         ).strip()
     return {"Content-Type": "application/json", "Authorization": "Bearer " + key}
@@ -153,13 +153,22 @@ def _request(method: str, path: str, body: dict | None = None,
     if body is not None:
         data = json.dumps(body).encode()
 
+    family = urllib.parse.urlsplit(path).path.split("/")[3:4]
     private = path.startswith("/api/v1/web-chat/") or path == "/api/v1/dashboard-users"
-    if private and _base_url() != "https://s4l.ai":
+    private_dm = path.startswith("/api/v1/") and bool(family) and family[0] in (
+        "dms", "dm-candidates", "dm-links", "prospects", "human-dm-replies",
+    )
+    if (private or private_dm) and _base_url() != "https://s4l.ai":
         raise ValueError("Private worker requests require the production S4L origin")
-    headers = _private_headers() if private else _headers()
+    if private_dm:
+        headers = _private_headers("S4L_DM_OPERATOR_KEY", "s4l-dm-operator")
+    elif private:
+        headers = _private_headers("S4L_PRIVATE_WORKER_KEY", "s4l-private-worker-key")
+    else:
+        headers = _headers()
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=_SSL_CONTEXT),
-        *([_NoRedirect()] if private else []),
+        *([_NoRedirect()] if private or private_dm else []),
     )
     delays = [1, 3, 9]
     last_err = None
