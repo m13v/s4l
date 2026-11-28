@@ -1,28 +1,13 @@
 #!/usr/bin/env python3
-"""Ingest human (Matt) replies to web-chat escalation emails from Gmail into Postgres.
-
-Mirror of scripts/ingest_human_dm_replies.py for the web-chat rail.
-
-Flow:
-  1. The Claude session ends a conversation by sending an escalation email with
-     subject `[WEB-CHAT #<thread_db_id>] <project>: <visitor_email>` from
-     i@m13v.com to the project's notify_email (or i@m13v.com).
-  2. Matt reads it, hits Reply in Gmail, types what he actually wants the
-     visitor to see, sends. Gmail keeps `[WEB-CHAT #<id>]` in the subject.
-  3. This script polls i@m13v.com for unread replies matching that token,
-     extracts the thread_db_id, strips quoted history, INSERTs as a
-     sender='founder' message AND fires Resend to the visitor's email.
-  4. Marks the Gmail message as read so we don't re-ingest.
-
-Usage:
-  python3 ingest_web_chat_replies.py             # ingest and report
-  python3 ingest_web_chat_replies.py --dry-run   # print, no DB writes
-"""
+"""Relay founder replies from the operator's Gmail Sent folder to their chat threads."""
 
 import argparse
 import base64
 import os
 import re
+import time
+from pathlib import Path
+from email.utils import parseaddr
 import subprocess
 import sys
 from email import message_from_bytes
@@ -31,16 +16,14 @@ from email.policy import default as email_default_policy
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from http_api import api_get
 
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
+sys.path.insert(0, os.path.expanduser("~/gmail-api"))
+from gmail_dwd_client import gmail_for
 
-GMAIL_TOKEN_PATH = os.path.expanduser("~/gmail-api/token_i_at_m13v.com.json")
-GMAIL_SCOPES = ["https://mail.google.com/"]
-
+MAILBOXES = ("i@m13v.com", "matt@mediar.ai")
+STATE_DIR = Path.home() / ".local" / "state" / "s4l-web-chat"
 WEB_CHAT_ID_RE = re.compile(r"\[WEB-CHAT\s*#(\d+)\]", re.IGNORECASE)
 RE_PREFIX_RE = re.compile(r"^\s*re\s*:", re.IGNORECASE)
-GMAIL_QUERY = 'is:unread subject:"Re: [WEB-CHAT #"'
+GMAIL_QUERY = 'in:sent subject:"WEB-CHAT"'
 
 QUOTE_MARKER_RES = [
     re.compile(r"^On .{5,200}\s+wrote:\s*$", re.MULTILINE | re.IGNORECASE),
@@ -48,28 +31,31 @@ QUOTE_MARKER_RES = [
     re.compile(r"^From:\s.+<.+>\s*$", re.MULTILINE),
 ]
 
-NODE_BIN = os.path.expanduser("~/.nvm/versions/node/v20.19.4/bin/node")
 SEND_REPLY = os.path.expanduser("~/social-autoposter/scripts/send_web_chat_reply.py")
 
 
-def gmail_service():
-    creds = Credentials.from_authorized_user_file(GMAIL_TOKEN_PATH, GMAIL_SCOPES)
-    if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        with open(GMAIL_TOKEN_PATH, "w") as f:
-            f.write(creds.to_json())
-    return build("gmail", "v1", credentials=creds)
+def list_candidates(service, after, before):
+    token = None
+    while True:
+        page = service.users().messages().list(
+            userId="me", q=f"{GMAIL_QUERY} after:{after} before:{before}",
+            labelIds=["SENT"], maxResults=100, pageToken=token,
+        ).execute()
+        yield from page.get("messages", [])
+        token = page.get("nextPageToken")
+        if not token:
+            break
 
 
-def list_candidates(service):
-    resp = service.users().messages().list(userId="me", q=GMAIL_QUERY, maxResults=50).execute()
-    return resp.get("messages", []) or []
-
-
-def fetch(service, message_id):
+def fetch(service, message_id, address):
     msg = service.users().messages().get(userId="me", id=message_id, format="raw").execute()
-    raw = base64.urlsafe_b64decode(msg["raw"].encode("ASCII"))
-    return message_from_bytes(raw, policy=email_default_policy)
+    if "SENT" not in msg.get("labelIds", []):
+        return None
+    raw = base64.urlsafe_b64decode(msg["raw"])
+    email_msg = message_from_bytes(raw, policy=email_default_policy)
+    if parseaddr(str(email_msg.get("From", "")))[1].lower() != address:
+        return None
+    return email_msg
 
 
 def pick_plain_body(email_msg):
@@ -116,114 +102,67 @@ def strip_quoted(body):
     return "\n".join(lines).strip()
 
 
+def process_message(service, address, gmail_id, dry_run):
+    email_msg = fetch(service, gmail_id, address)
+    if email_msg is None:
+        return
+    subject = str(email_msg.get("Subject", ""))
+    match = WEB_CHAT_ID_RE.search(subject)
+    if not match or not RE_PREFIX_RE.match(subject):
+        return
+    text = strip_quoted(pick_plain_body(email_msg))
+    if not text:
+        return
+    dedup = api_get("/api/v1/web-chat/gmail-ingested", query={"gmail_id": gmail_id})
+    if (dedup.get("data") or {}).get("ingested_message_id"):
+        return
+    thread = api_get(f"/api/v1/web-chat/thread-by-id/{int(match.group(1))}", ok_on_404=True).get("data")
+    if not thread:
+        return
+    if dry_run:
+        print(f"Found operator reply for chat #{match.group(1)}")
+        return
+    subprocess.run([
+        sys.executable, SEND_REPLY, "--thread", thread["thread_id"], "--text", text,
+        "--name", "Matt", "--sender", "founder", "--ingested-gmail-id", gmail_id,
+    ], check=True, timeout=60)
+
+
+def poll(address, dry_run):
+    cursor = STATE_DIR / address
+    now = int(time.time())
+    if not cursor.exists():
+        # Only relay messages sent after this mailbox was connected.
+        if not dry_run:
+            cursor.write_text(str(now))
+        after = now
+    else:
+        after = int(cursor.read_text())
+    service = gmail_for(address).service
+    candidates = list(list_candidates(service, after - 1, now))
+    for candidate in reversed(candidates):
+        process_message(service, address, candidate["id"], dry_run)
+    if not dry_run:
+        pending = cursor.with_suffix(".tmp")
+        pending.write_text(str(max(after, now - 60)))
+        os.replace(pending, cursor)
+    print(f"{address}: checked {len(candidates)} candidate(s)")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-
-    try:
-        service = gmail_service()
-    except Exception as e:
-        print(f"FATAL: could not build Gmail service: {e}", file=sys.stderr)
-        sys.exit(2)
-
-    candidates = list_candidates(service)
-    if not candidates:
-        print("no candidate Gmail replies for [WEB-CHAT #...]")
-        return
-
-    ingested = skipped = 0
-    for c in candidates:
-        gmail_id = c["id"]
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    failures = 0
+    for address in MAILBOXES:
         try:
-            email_msg = fetch(service, gmail_id)
-        except Exception as e:
-            print(f"  SKIP {gmail_id}: fetch failed: {e}")
-            skipped += 1
-            continue
-
-        subject = email_msg.get("Subject", "") or ""
-        m = WEB_CHAT_ID_RE.search(subject)
-        if not m:
-            print(f"  SKIP {gmail_id}: no [WEB-CHAT #N] token ({subject!r})")
-            skipped += 1
-            continue
-        if not RE_PREFIX_RE.match(subject):
-            print(f"  SKIP {gmail_id}: not a reply ({subject!r})")
-            skipped += 1
-            continue
-
-        thread_db_id = int(m.group(1))
-        thread_resp = api_get(
-            f"/api/v1/web-chat/thread-by-id/{thread_db_id}", ok_on_404=True
-        )
-        if thread_resp.get("_not_found"):
-            print(f"  SKIP {gmail_id}: thread #{thread_db_id} not found")
-            skipped += 1
-            continue
-        thread = thread_resp.get("data") or {}
-
-        body = pick_plain_body(email_msg)
-        reply_text = strip_quoted(body)
-        if not reply_text:
-            print(f"  SKIP {gmail_id}: empty after stripping quotes")
-            skipped += 1
-            continue
-
-        # Dedup on gmail id (partial unique index in schema, but pre-check anyway).
-        dedup = api_get(
-            "/api/v1/web-chat/gmail-ingested", query={"gmail_id": gmail_id}
-        )
-        already_id = (dedup.get("data") or {}).get("ingested_message_id")
-        if already_id:
-            print(f"  SKIP {gmail_id}: already ingested as msg #{already_id}")
-            skipped += 1
-            try:
-                service.users().messages().modify(
-                    userId="me", id=gmail_id, body={"removeLabelIds": ["UNREAD"]}
-                ).execute()
-            except Exception:
-                pass
-            continue
-
-        print(f"  MATCH {gmail_id}: WEB-CHAT #{thread_db_id} ({thread['project_name']}/{thread['visitor_email']}) reply {reply_text[:80]!r}")
-
-        if args.dry_run:
-            ingested += 1
-            continue
-
-        # Insert as sender='founder' AND fire visitor email via send-email.js
-        # (use send_web_chat_reply.py so the dedup + email logic stays in one place).
-        # Pass --ingested-gmail-id so the reply endpoint stamps it on the
-        # inserted row directly, keeping dedup honest on re-runs.
-        try:
-            subprocess.run(
-                [sys.executable, SEND_REPLY,
-                 "--thread", thread["thread_id"],
-                 "--text", reply_text,
-                 "--name", "matt",
-                 "--sender", "founder",
-                 "--ingested-gmail-id", gmail_id],
-                check=True,
-                timeout=60,
-            )
-        except Exception as e:
-            print(f"  ERROR {gmail_id}: send_web_chat_reply.py failed: {e}")
-            skipped += 1
-            continue
-
-        # Mark gmail as read.
-        try:
-            service.users().messages().modify(
-                userId="me", id=gmail_id, body={"removeLabelIds": ["UNREAD"]}
-            ).execute()
-        except Exception as e:
-            print(f"  WARN {gmail_id}: could not mark read: {e}")
-
-        ingested += 1
-
-    print(f"done. ingested={ingested} skipped={skipped} candidates={len(candidates)}")
+            poll(address, args.dry_run)
+        except (Exception, SystemExit) as exc:
+            print(f"Could not poll {address}: {type(exc).__name__}", file=sys.stderr)
+            failures += 1
+    return int(bool(failures))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
