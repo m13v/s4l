@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -109,6 +110,21 @@ def _headers():
     return headers
 
 
+def _private_headers():
+    key = os.environ.get("S4L_PRIVATE_WORKER_KEY")
+    if not key:
+        key = subprocess.check_output(
+            ["/usr/bin/security", "find-generic-password", "-s", "s4l-private-worker-key", "-w"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    return {"Content-Type": "application/json", "Authorization": "Bearer " + key}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _request(method: str, path: str, body: dict | None = None,
              query: dict | None = None, ok_on_conflict: bool = False,
              ok_on_404: bool = False):
@@ -137,16 +153,22 @@ def _request(method: str, path: str, body: dict | None = None,
     if body is not None:
         data = json.dumps(body).encode()
 
+    private = path.startswith("/api/v1/web-chat/") or path == "/api/v1/dashboard-users"
+    if private and _base_url() != "https://s4l.ai":
+        raise ValueError("Private worker requests require the production S4L origin")
+    headers = _private_headers() if private else _headers()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=_SSL_CONTEXT),
+        *([_NoRedirect()] if private else []),
+    )
     delays = [1, 3, 9]
     last_err = None
     for attempt, delay in enumerate(delays, 1):
         try:
             req = urllib.request.Request(
-                url, data=data, headers=_headers(), method=method,
+                url, data=data, headers=headers, method=method,
             )
-            with urllib.request.urlopen(
-                req, timeout=30, context=_SSL_CONTEXT
-            ) as resp:
+            with opener.open(req, timeout=60) as resp:
                 raw = resp.read()
                 if not raw:
                     return {}
