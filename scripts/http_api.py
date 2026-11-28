@@ -168,7 +168,7 @@ def _request(method: str, path: str, body: dict | None = None,
             req = urllib.request.Request(
                 url, data=data, headers=headers, method=method,
             )
-            with opener.open(req, timeout=60) as resp:
+            with opener.open(req, timeout=60 if private else 30) as resp:
                 raw = resp.read()
                 if not raw:
                     return {}
