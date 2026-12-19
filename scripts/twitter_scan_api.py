@@ -33,9 +33,11 @@ module load, which is exactly the dependency this transport exists to avoid.
 Standalone (replicates the cycle's heredoc loop; same env contract:
 QUERIES_TMP, FRESHNESS_HOURS_DISCOVER, ENGAGED_TWEET_IDS, SCAN_TWEETS_FILE,
 BATCH_ID):
-    TWITTERAPI_IO_KEY=... QUERIES_TMP=/tmp/q.json python3 scripts/twitter_scan_api.py
+    BLIPBIRD_API_KEY=... QUERIES_TMP=/tmp/q.json python3 scripts/twitter_scan_api.py
 
-Key resolution: $TWITTERAPI_IO_KEY, else macOS keychain `twitterapi-io-key`.
+TwitterAPI.io discontinued service (410). Set BLIPBIRD_API_KEY to opt into
+paid search. Only legacy requests read TWITTERAPI_IO_KEY or the macOS
+twitterapi-io-key entry. Legacy price estimates do not apply to Blipbird.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -59,6 +62,7 @@ _SIDECAR = (
     / "twitter-scan-attempts.jsonl"
 )
 
+_BLIPBIRD_BASE = "https://api.blipbird.com/twitter/tweet/advanced_search"
 _API_BASE = "https://api.twitterapi.io/twitter/tweet/advanced_search"
 _STATUS_ID_RE = re.compile(r"/status/(\d+)")
 
@@ -167,14 +171,27 @@ def _map_tweet(t: dict) -> dict | None:
     }
 
 
-def _search(query: str, key: str) -> list[dict]:
+def _search(query: str, key: str, *, base: str = _API_BASE) -> list[dict]:
     url = (
-        f"{_API_BASE}?queryType=Latest&query={urllib.parse.quote(query)}"
+        f"{base}?queryType=Latest&query={urllib.parse.quote(query)}"
     )
-    req = urllib.request.Request(url, headers={"X-API-Key": key})
-    with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as resp:
-        body = json.loads(resp.read().decode())
-    return body.get("tweets") or []
+    req = urllib.request.Request(url)
+    req.add_unredirected_header("X-API-Key", key)
+    try:
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as resp:
+            body = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 410 and base == _API_BASE:
+            raise RuntimeError("TwitterAPI.io discontinued service (410). Set BLIPBIRD_API_KEY.") from exc
+        raise
+    if body.get("error") or body.get("status") in ("error", "failed"):
+        raise RuntimeError("X provider rejected the scan")
+    tweets = body.get("tweets")
+    if tweets is None and isinstance(body.get("data"), dict):
+        tweets = body["data"].get("tweets")
+    if not isinstance(tweets, list):
+        raise RuntimeError("Missing X search results")
+    return tweets
 
 
 def _write_sidecar(rec: dict) -> None:
@@ -205,15 +222,17 @@ def scan(
     skip_ids=None,
     settle_seconds: float = 0.0,  # signature parity with twitter_scan.scan; unused
 ) -> list:
-    key = _api_key()
+    blipbird_key = os.environ.get("BLIPBIRD_API_KEY", "").strip()
+    base = _BLIPBIRD_BASE if blipbird_key else _API_BASE
+    key = blipbird_key or _api_key()
     if not key:
         raise RuntimeError(
-            "no TWITTERAPI_IO_KEY in env and no keychain twitterapi-io-key entry"
+            "no X read credential available. Set BLIPBIRD_API_KEY for live search"
         )
     skip = {str(s) for s in (skip_ids or [])}
     api_query = _build_query(query, int(freshness_hours))
 
-    raw = _search(api_query, key)
+    raw = _search(api_query, key, base=base)
     mapped = [m for m in (_map_tweet(t) for t in raw) if m]
     pre_count = len(mapped)
 
@@ -242,7 +261,7 @@ def scan(
             "project": project,
             "search_topic": search_topic,
             "freshness_hours": int(freshness_hours),
-            "url": f"{_API_BASE}?queryType=Latest&query={urllib.parse.quote(api_query)}",
+            "url": f"{base}?queryType=Latest&query={urllib.parse.quote(api_query)}",
             "pre_count": pre_count,
             "kept_after_age": len(fresh),
             "dropped_age": dropped_age,
